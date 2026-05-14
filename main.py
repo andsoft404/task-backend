@@ -9,11 +9,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # Local SQLite fallback can run without PostgreSQL deps.
+    psycopg = None
+    dict_row = None
+
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("PLANNER_DB_PATH", os.path.join(ROOT_DIR, "planner.db"))
-HOST = os.environ.get("PLANNER_HOST", "127.0.0.1")
-PORT = int(os.environ.get("PLANNER_PORT", "8000"))
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("PLANNER_DATABASE_URL")
+HOST = os.environ.get("PLANNER_HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", os.environ.get("PLANNER_PORT", "8000")))
 
 
 DEFAULT_STATE: dict[str, Any] = {
@@ -109,14 +117,32 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def get_connection() -> sqlite3.Connection:
+def get_sqlite_connection() -> sqlite3.Connection:
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def init_db() -> None:
-    with get_connection() as conn:
+def get_postgres_connection():
+    if psycopg is None:
+        raise RuntimeError(
+            "DATABASE_URL is set, but psycopg is not installed. "
+            "Run `pip install -r requirements.txt` before starting the backend."
+        )
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured.")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+def using_postgres() -> bool:
+    return bool(DATABASE_URL)
+
+
+def init_sqlite_db() -> None:
+    with get_sqlite_connection() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS planner_state (
@@ -140,18 +166,64 @@ def init_db() -> None:
             )
 
 
-def load_state() -> dict[str, Any]:
-    with get_connection() as conn:
+def init_postgres_db() -> None:
+    with get_postgres_connection() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS planner_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                state_json TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL
+            )
+            """
+        )
+        row = conn.execute("SELECT id FROM planner_state WHERE id = 1").fetchone()
+        if row is None:
+            state_json = json.dumps(DEFAULT_STATE, ensure_ascii=False)
+            timestamp = now_iso()
+            conn.execute(
+                """
+                INSERT INTO planner_state (id, state_json, created_at, updated_at)
+                VALUES (1, %s, %s, %s)
+                """,
+                (state_json, timestamp, timestamp),
+            )
+
+
+def init_db() -> None:
+    if using_postgres():
+        init_postgres_db()
+    else:
+        init_sqlite_db()
+
+
+def load_sqlite_state() -> dict[str, Any]:
+    with get_sqlite_connection() as conn:
         row = conn.execute("SELECT state_json FROM planner_state WHERE id = 1").fetchone()
     if row is None:
         return DEFAULT_STATE
     return json.loads(row["state_json"])
 
 
-def save_state(state: dict[str, Any]) -> dict[str, Any]:
+def load_postgres_state() -> dict[str, Any]:
+    with get_postgres_connection() as conn:
+        row = conn.execute("SELECT state_json FROM planner_state WHERE id = 1").fetchone()
+    if row is None:
+        return DEFAULT_STATE
+    return json.loads(row["state_json"])
+
+
+def load_state() -> dict[str, Any]:
+    if using_postgres():
+        return load_postgres_state()
+    return load_sqlite_state()
+
+
+def save_sqlite_state(state: dict[str, Any]) -> dict[str, Any]:
     state_json = json.dumps(state, ensure_ascii=False)
     timestamp = now_iso()
-    with get_connection() as conn:
+    with get_sqlite_connection() as conn:
         conn.execute(
             """
             INSERT INTO planner_state (id, state_json, created_at, updated_at)
@@ -163,6 +235,29 @@ def save_state(state: dict[str, Any]) -> dict[str, Any]:
             (state_json, timestamp, timestamp),
         )
     return state
+
+
+def save_postgres_state(state: dict[str, Any]) -> dict[str, Any]:
+    state_json = json.dumps(state, ensure_ascii=False)
+    timestamp = now_iso()
+    with get_postgres_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO planner_state (id, state_json, created_at, updated_at)
+            VALUES (1, %s, %s, %s)
+            ON CONFLICT(id) DO UPDATE SET
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at
+            """,
+            (state_json, timestamp, timestamp),
+        )
+    return state
+
+
+def save_state(state: dict[str, Any]) -> dict[str, Any]:
+    if using_postgres():
+        return save_postgres_state(state)
+    return save_sqlite_state(state)
 
 
 def reset_state() -> dict[str, Any]:
